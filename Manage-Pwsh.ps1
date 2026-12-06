@@ -5,7 +5,9 @@
 
 .DESCRIPTION
     Background: Starting with PowerShell 7.7 there is no MSI package anymore. The MSIX package is
-    registered per user only and cannot be used by SYSTEM. Veeam B&R 13.x requires pwsh >= 7.6.
+    registered per user only and cannot be used by SYSTEM - so scheduled tasks, services and
+    monitoring agents running as SYSTEM (e.g. Veeam B&R 13.x, which requires pwsh >= 7.6) have
+    no supported way to get a current PowerShell 7.
 
     Layout:  C:\Program Files\pwsh\<a.b.c.d>\        one folder per version
              C:\Program Files\pwsh\7  -> symlink     points to the active version
@@ -16,7 +18,8 @@
 
       (no parameters)           Update run - this is what the scheduled task does:
                                 1. determine the latest stable 7.x release (no preview/draft)
-                                2. if new: download win-x64.zip, verify SHA256, extract
+                                2. if new: download win-x64.zip into RAM (never written to disk),
+                                   verify SHA256, extract from memory
                                 3. smoke test (pwsh.exe starts and reports the expected version)
                                 4. point the symlink to the latest version   (skipped when pinned)
                                 5. clean up
@@ -24,20 +27,31 @@
       -List                     list available stable versions (with status
                                 installed / active / pinned)
 
-      -Setup                    initial setup: install the latest version and point the link to it.
-      -Setup -Version 7.6.10    install a specific version and point the link to it.
+      -Setup                    initial setup:
+                                - installs this script to C:\ProgramData\pwsh-manager\ and locks
+                                  the folder down (inheritance off; SYSTEM + Administrators full
+                                  control, Users read/execute only)
+                                - installs the latest version and points the link to it
+                                - adds C:\Program Files\pwsh\7 to the machine PATH
+                                  (unless -AddToPath:$false)
+      -Setup -Version 7.6.10    same, but installs a specific version.
                                 Note: without -Pin, the next auto-update run switches back to the
                                 latest version.
                                 If a different version is pinned, -Setup aborts (run -Unpin first).
+      -AddToPath:$false         (with -Setup) do not add the link folder to the machine PATH.
+                                Default is $true. An existing PATH entry is left untouched.
 
       -Pin                      pin the active version (link target):
                                 creates 'pwsh-manager.lock' (content: version number) in its folder.
       -Unpin                    remove the lock file(s).
 
       -AutoUpdate:$true         create the scheduled task '\pwsh-manager' (SYSTEM, daily at
-                                -AutoUpdateTime). Copies this script to
-                                C:\ProgramData\pwsh-manager\Manage-Pwsh.ps1 for that purpose.
+                                -AutoUpdateTime). The task runs the installed copy
+                                C:\ProgramData\pwsh-manager\Manage-Pwsh.ps1 (refreshed from the
+                                calling script if it differs).
                                 If the task already exists, it is updated without error.
+                                Note: after 'git pull' run -Setup or -AutoUpdate:$true again so the
+                                installed copy is refreshed.
       -AutoUpdate:$false        remove the scheduled task. No error if it does not exist.
 
     CLEANUP
@@ -63,8 +77,33 @@
     Exit code: 0 = ok, 1 = error
 
 .NOTES
-    Status: 2026-12-06 - draft, test before deploying to FES-HOST.
+    Name     : PWSH7-Manager (Manage-Pwsh.ps1)
+    Version  : 1.0.0 (2026-12-06)
+    Author   : Chris (0extr3m0) - https://github.com/0extr3m0
+    Project  : https://github.com/0extr3m0/PWSH7-Manager
+
+    Copyright (C) 2026 Chris (0extr3m0)
+    SPDX-License-Identifier: GPL-3.0-or-later
+
+    This program is free software: you can redistribute it and/or modify it under the terms of
+    the GNU General Public License as published by the Free Software Foundation, either
+    version 3 of the License, or (at your option) any later version. It is distributed WITHOUT
+    ANY WARRANTY; see the LICENSE file or <https://www.gnu.org/licenses/>.
+
+    Additional term (GPLv3 section 7(b)): this author attribution - name, profile link and project
+    link above - must be preserved in this file and in all copies, forks and derived works.
+
+    Trademarks / no affiliation: PowerShell, Windows and Microsoft are trademarks of the
+    Microsoft group of companies. This is an independent, community-built tool. It was created
+    without the participation, review or endorsement of Microsoft and is not affiliated with
+    Microsoft. No rights to Microsoft trademarks or products are claimed. PowerShell itself is
+    downloaded unmodified from Microsoft's official GitHub releases and is subject to its own
+    license (MIT).
+
     ASCII only, so that PS 5.1 reads the file correctly without a BOM.
+
+.LINK
+    https://github.com/0extr3m0/PWSH7-Manager
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
@@ -73,12 +112,13 @@ param(
     [string]         $Version,                       # only with -Setup, e.g. 7.6.10 or 7.6.10.0
     [switch]         $Pin,
     [switch]         $Unpin,
-    [Nullable[bool]] $AutoUpdate,                    # -AutoUpdate:$true / -AutoUpdate:$false
+    [object]         $AutoUpdate,                    # -AutoUpdate:$true / -AutoUpdate:$false (bool or text)
     [string]         $AutoUpdateTime = '04:23',      # time of day for the daily task (HH:mm)
     [int]            $Major          = 7,
     [string]         $BaseDir        = 'C:\Program Files\pwsh',
     [string]         $StateDir       = 'C:\ProgramData\pwsh-manager',
     [int]            $Keep           = 2,            # older versions kept besides the latest
+    [object]         $AddToPath      = $true,        # only with -Setup: add link folder to machine PATH (bool or text)
     [switch]         $Force                          # re-download/extract even if already present
 )
 
@@ -102,6 +142,21 @@ $WhatIfPreference  = $false
 $ConfirmPreference = 'None'
 
 # --- Validate parameters -------------------------------------------------------------------
+# -AutoUpdate and -AddToPath accept real booleans and text: with "powershell.exe -File ..."
+# every argument arrives as a string ("$true", "True", "1", ...), which [bool] would reject.
+function ConvertTo-Bool($value, [string]$name) {
+    if ($value -is [bool]) { return $value }
+    if ($value -is [int])  { return [bool]$value }
+    switch -Regex ([string]$value) {
+        '^\s*\$?(true|1|yes|on)\s*$'   { return $true }
+        '^\s*\$?(false|0|no|off)\s*$'  { return $false }
+    }
+    Write-Host "Error: invalid value '$value' for -$name (use `$true or `$false)."   # Write-Host: not swallowed by the assignment
+    exit 1
+}
+if ($null -ne $AutoUpdate) { $AutoUpdate = ConvertTo-Bool $AutoUpdate 'AutoUpdate' }
+$AddToPath = ConvertTo-Bool $AddToPath 'AddToPath'
+
 $cmds = @()
 if ($List)                 { $cmds += '-List' }
 if ($Setup)                { $cmds += '-Setup' }
@@ -110,12 +165,12 @@ if ($Unpin)                { $cmds += '-Unpin' }
 if ($null -ne $AutoUpdate) { $cmds += '-AutoUpdate' }
 if ($cmds.Count -gt 1) { Write-Output "Error: only one command per call allowed ($($cmds -join ', '))."; exit 1 }
 if ($Version -and -not $Setup) { Write-Output 'Error: -Version can only be used together with -Setup.'; exit 1 }
+if ($PSBoundParameters.ContainsKey('AddToPath') -and -not $Setup) { Write-Output 'Error: -AddToPath can only be used together with -Setup.'; exit 1 }
 
 $lockName   = 'pwsh-manager.lock'
 $taskName   = 'pwsh-manager'
 $taskPath   = '\'
 $logDir     = Join-Path $StateDir 'log'
-$dlDir      = Join-Path $StateDir 'download'
 $status     = Join-Path $StateDir 'status.json'
 $scriptDest = Join-Path $StateDir 'Manage-Pwsh.ps1'
 $link       = Join-Path $BaseDir ([string]$Major)
@@ -262,31 +317,116 @@ function Install-Release($rel) {
         if (-not (Approve $verDir "Download $zipName ($([math]::Round($asset.size / 1MB, 1)) MB), verify and extract")) {
             return $null
         }
-        $zip = Join-Path $dlDir $zipName
-        Log "Downloading $($asset.browser_download_url) ($([math]::Round($asset.size / 1MB, 1)) MB)"
-        Invoke-WebRequest -UseBasicParsing -Headers @{ 'User-Agent' = 'pwsh-manager' } -Uri $asset.browser_download_url -OutFile $zip
+        # Download straight into RAM (byte[]) - the ZIP never touches the disk
+        Log "Downloading $($asset.browser_download_url) ($([math]::Round($asset.size / 1MB, 1)) MB) into memory"
+        $wc = New-Object System.Net.WebClient
+        $wc.Headers.Add('User-Agent', 'pwsh-manager')
+        try { $bytes = $wc.DownloadData($asset.browser_download_url) } finally { $wc.Dispose() }
+        Write-Verbose "Received $($bytes.Length) bytes"
 
-        $actual = (Get-FileHash -Path $zip -Algorithm SHA256).Hash
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $actual = -join ($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('X2') }) } finally { $sha.Dispose() }
         if ($actual -ne $expected.ToUpper()) {
-            Remove-Item $zip -Force
+            $bytes = $null
             throw "SHA256 mismatch: expected $expected, got $actual"
         }
         Log "SHA256 ok: $actual"
 
-        # Extract to a temp folder, then rename -> never a half-extracted version folder
+        # Extract from memory to a temp folder, then rename -> never a half-extracted version folder
         $tmpDir = "$verDir.tmp"
         if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force }
         if (Test-Path $verDir) { Remove-Item $verDir -Recurse -Force }   # only with -Force or a broken state
+        Add-Type -AssemblyName System.IO.Compression
         Add-Type -AssemblyName System.IO.Compression.FileSystem
-        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmpDir)
+        $ms = New-Object System.IO.MemoryStream(, $bytes)
+        try {
+            $za = New-Object System.IO.Compression.ZipArchive($ms, [IO.Compression.ZipArchiveMode]::Read)
+            try { [IO.Compression.ZipFileExtensions]::ExtractToDirectory($za, $tmpDir) } finally { $za.Dispose() }
+        } finally { $ms.Dispose(); $bytes = $null; [GC]::Collect() }
         Rename-Item -Path $tmpDir -NewName (Split-Path $verDir -Leaf)
-        Remove-Item $zip -Force
         Log "Extracted to $verDir"
     } else {
         Log "Version already present: $verDir"
     }
     Test-Pwsh $exe $rel.Version
     return $verDir
+}
+
+# Lock down the state folder: no inheritance from C:\ProgramData (where Users may create files);
+# SYSTEM + Administrators full control, Users read/execute. SIDs keep it language-independent.
+function Set-StateDirAcl {
+    if (-not (Approve $StateDir 'Set permissions (inheritance off; SYSTEM/Administrators full, Users read)')) { return }
+    $sys   = New-Object Security.Principal.SecurityIdentifier('S-1-5-18')
+    $admin = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $users = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')
+    $inh   = [Security.AccessControl.InheritanceFlags]'ContainerInherit, ObjectInherit'
+    $prop  = [Security.AccessControl.PropagationFlags]::None
+    $allow = [Security.AccessControl.AccessControlType]::Allow
+    $acl = New-Object Security.AccessControl.DirectorySecurity
+    $acl.SetAccessRuleProtection($true, $false)
+    $acl.SetOwner($admin)
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($sys,   'FullControl',    $inh, $prop, $allow)))
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($admin, 'FullControl',    $inh, $prop, $allow)))
+    $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule($users, 'ReadAndExecute', $inh, $prop, $allow)))
+    Set-Acl -LiteralPath $StateDir -AclObject $acl
+    # Files/folders already inside: drop explicit ACEs and inherit from the locked-down folder
+    Get-ChildItem -LiteralPath $StateDir -Recurse -Force | ForEach-Object {
+        $a = Get-Acl -LiteralPath $_.FullName
+        $a.SetAccessRuleProtection($false, $false)
+        foreach ($r in @($a.Access | Where-Object { -not $_.IsInherited })) { [void]$a.RemoveAccessRuleSpecific($r) }
+        Set-Acl -LiteralPath $_.FullName -AclObject $a
+    }
+    Log "Permissions set on $StateDir (inheritance off; SYSTEM/Administrators full, Users read)." 'CHANGE'
+}
+
+# Install this script into the state folder (the scheduled task always runs that copy)
+function Install-Self {
+    if (-not $PSCommandPath) { Log 'Script path unknown - cannot install the script copy.' 'WARN'; return }
+    if ($PSCommandPath -eq $scriptDest) { Write-Verbose 'Running from the installed copy - nothing to copy.'; return }
+    if ((Test-Path $scriptDest) -and
+        ((Get-FileHash $scriptDest -Algorithm SHA256).Hash -eq (Get-FileHash $PSCommandPath -Algorithm SHA256).Hash)) {
+        Log "Installed script copy is up to date: $scriptDest"
+        return
+    }
+    if (Approve $scriptDest "Install script copy from $PSCommandPath") {
+        Copy-Item -LiteralPath $PSCommandPath -Destination $scriptDest -Force
+        Log "Script installed to $scriptDest." 'CHANGE'
+    }
+}
+
+# Append the link folder to the machine PATH if missing (existing entries are left untouched).
+# Edits the registry value directly and keeps its existing type (REG_SZ or REG_EXPAND_SZ) and
+# unexpanded entries like %SystemRoot% ([Environment]::SetEnvironmentVariable would rewrite them).
+function Add-PwshToPath {
+    $keyPath = 'SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+    $key = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($keyPath, $true)
+    try {
+        $raw   = [string]$key.GetValue('Path', '', [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $parts = @($raw -split ';' | Where-Object { $_ })
+        $hit = $parts | Where-Object { [Environment]::ExpandEnvironmentVariables($_).TrimEnd('\') -eq $link.TrimEnd('\') }
+        if ($hit) { Log "Machine PATH already contains $link."; return }
+        if (-not (Approve 'Machine PATH' "Append $link")) { return }
+        $kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+        if ($key.GetValueNames() -contains 'Path') { $kind = $key.GetValueKind('Path') }
+        Write-Verbose "Machine PATH value type: $kind (kept)"
+        $key.SetValue('Path', (($parts + $link) -join ';'), $kind)
+    } finally { $key.Close() }
+
+    # Tell running applications (Explorer etc.) that the environment changed
+    if (-not ('PwshMgr.Native' -as [type])) {
+        Add-Type -Namespace PwshMgr -Name Native -MemberDefinition @'
+[DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam,
+    uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);
+'@
+    }
+    $res = [UIntPtr]::Zero
+    [void][PwshMgr.Native]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$res)
+    Log "Added $link to the machine PATH (applies to new sessions)." 'CHANGE'
+
+    $other = $parts | ForEach-Object { [Environment]::ExpandEnvironmentVariables($_) } |
+        Where-Object { Test-Path (Join-Path $_ 'pwsh.exe') } | Select-Object -First 1
+    if ($other) { Log "Note: $other\pwsh.exe comes earlier in PATH and takes precedence." 'WARN' }
 }
 
 # Keep the newest installed + $Keep older ones; pinned version and link target are always kept
@@ -338,8 +478,9 @@ if ($List) {
 # ===========================================================================================
 # All other commands: logging, single instance
 # ===========================================================================================
+$newStateDir = -not (Test-Path $StateDir)
 if (-not $dry) {
-    foreach ($d in @($StateDir, $logDir, $dlDir, $BaseDir)) {
+    foreach ($d in @($StateDir, $logDir, $BaseDir)) {
         if (-not (Test-Path $d)) { New-Item -ItemType Directory -Path $d -Force | Out-Null }
     }
 }
@@ -354,17 +495,15 @@ try {
     if ($target) { $current = Split-Path $target -Leaf }
     Log "Start [$(if ($cmds) { $cmds -join ' ' } else { 'Update' })] (Major=$Major, User=$([Environment]::UserName), Link -> $target)"
 
+    # A freshly created state folder is always locked down; -Setup re-applies the permissions
+    if ($newStateDir -or $Setup) { Set-StateDirAcl }
+
     # --- -AutoUpdate ---------------------------------------------------------------------
     if ($null -ne $AutoUpdate) {
         $existing = Get-ScheduledTask -TaskName $taskName -TaskPath $taskPath -ErrorAction SilentlyContinue
         if ($AutoUpdate) {
-            # Copy the script to a fixed location so the task does not depend on Downloads/profiles
-            if ($PSCommandPath -and ($PSCommandPath -ne $scriptDest)) {
-                if (Approve $scriptDest "Copy script from $PSCommandPath") {
-                    Copy-Item -LiteralPath $PSCommandPath -Destination $scriptDest -Force
-                    Log "Script copied to $scriptDest." 'CHANGE'
-                }
-            }
+            # The task runs the installed copy, never the caller's file (e.g. a clone in a user profile)
+            Install-Self
             $at       = [datetime]::ParseExact($AutoUpdateTime, 'HH:mm', $null)
             $action   = New-ScheduledTaskAction -Execute "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
                           -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$scriptDest`""
@@ -442,12 +581,14 @@ try {
         if ($pinInfo -and $pinInfo.Dir.Name -ne $rel.Name) {
             throw "Pinned to $($pinInfo.Dir.Name) - -Setup for $($rel.Name) aborted. Run -Unpin first."
         }
+        Install-Self
         $verDir = Install-Release $rel
         if ($verDir) {
             if ((Set-Link $verDir) -or ($target -eq $verDir)) { $current = $rel.Name }
         } else {
             Log "Install of $($rel.Name) skipped - link not changed." 'WARN'
         }
+        if ($AddToPath) { Add-PwshToPath } else { Log 'PATH not changed (-AddToPath:$false).' }
         Invoke-Cleanup
         if ($rel.Name -ne $latestName -and -not $pinInfo) {
             Log "Note: $($rel.Name) is not the latest version - without -Pin the next auto-update run switches to $latestName." 'WARN'

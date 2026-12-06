@@ -1,0 +1,46 @@
+PWSH7-Manager
+Copyright (C) 2026 Chris (0extr3m0)
+https://github.com/0extr3m0
+Original project: https://github.com/0extr3m0/PWSH7-Manager
+
+Licensed under the GNU General Public License, version 3 or (at your option) any later version.
+See the LICENSE file.
+
+
+ADDITIONAL TERMS (GNU GPL version 3, section 7(b))
+--------------------------------------------------
+
+In addition to the terms of the GPLv3, the following term applies to this work and to all
+copies, modified versions, forks and derived works:
+
+  The author attribution
+
+      Chris (0extr3m0) - https://github.com/0extr3m0
+
+  and the link to the original project
+
+      https://github.com/0extr3m0/PWSH7-Manager
+
+  must be preserved
+    - in the header (comment-based help, .NOTES section) of Manage-Pwsh.ps1 and of every
+      file derived from it, and
+    - in the documentation (e.g. README) of any distribution, fork or derived work.
+
+  A modified version must be clearly marked as modified and must not be presented as the
+  original work.
+
+
+TRADEMARKS AND AFFILIATION
+--------------------------
+
+PowerShell, Windows and Microsoft are trademarks of the Microsoft group of companies. All other
+trademarks are the property of their respective owners and are used for identification only.
+
+No rights to any Microsoft trademark, product or software are claimed.
+
+PWSH7-Manager is an independent, self-built tool. It was created without the participation,
+review, approval or endorsement of Microsoft and is not affiliated with Microsoft.
+
+PowerShell is not included in this repository. The script downloads the official, unmodified
+release packages from https://github.com/PowerShell/PowerShell; PowerShell is licensed separately
+by Microsoft under its own license.
