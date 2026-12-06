@@ -74,7 +74,7 @@ that ZIP into a proper, system-wide, self-updating installation.
 ## Requirements
 
 **In production use** on Windows Server 2022 (Windows PowerShell 5.1.20348) with PowerShell 7.6.10
-and 7.7.0, running a Veeam Backup & Replication 13.1 collector as SYSTEM.
+and 7.7.0.
 
 - Windows 10 / 11 or Windows Server 2016 or later, x64 (only Windows Server 2022 has been tested so far)
 - Windows PowerShell 5.1 (built into Windows)
